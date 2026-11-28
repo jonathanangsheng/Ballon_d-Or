@@ -1,5 +1,6 @@
 """Rank Ballon d'Or nominees with a small neural network (structure: one Dense hidden layer, 
-linear output, full-batch gradient descent on MSE). Standard library only.
+linear output, full-batch gradient descent on MSE). TensorFlow/Keras; torch_check() checks
+its gradients against a PyTorch copy.
 
 Target: (11 - rank) / 10 for the top 10, 0 below; each year's prediction is sorted and the top
 10 scored with split.score(). Model choice uses leave-one-year-out on 2000-2015 only.
@@ -12,12 +13,14 @@ hits beat it per edition, with the 95% bootstrap interval of the gain above 0 (s
     python model/nn_model.py           # select on 2000-2015, evaluate on 2016-2025
     python model/nn_model.py --final   # also refit on 2000-2025 and score 2026 (do this once)
     python model/nn_model.py --final --rescore   # score again anyway; logged as post hoc
+    python model/nn_model.py --ablation  # also refit the final model without each input (2000-2015 only)
 
 Every --final scoring is appended to results/final_<year>.json; the first entry is the blind one.
 """
 import csv
 import json
 import math
+import os
 import random
 import statistics
 import subprocess
@@ -26,6 +29,12 @@ from collections import namedtuple
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date
 from pathlib import Path
+
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")  # oneDNN reorders float sums; off for repeatable runs
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")  # hide TF startup notices, printed once per worker
+import keras  # noqa: E402
+import tensorflow as tf  # noqa: E402
+import torch  # noqa: E402
 
 from split import HIDDEN_YEAR, TEST_YEARS, TRAIN_YEARS, load_year, score
 
@@ -38,6 +47,9 @@ POSITIONS = ["goalkeeper", "defender", "midfielder", "forward"]
 SEEDS = [8, 18, 28, 38, 48]
 EPOCHS = 2000
 ROOT = Path(__file__).parent.parent
+keras.config.set_floatx("float64")  # match the float precision of the stdlib version
+tf.config.threading.set_intra_op_parallelism_threads(1)  # one process per core already (main)
+tf.config.threading.set_inter_op_parallelism_threads(1)
 EDITIONS = sorted(int(p.stem) for p in (ROOT / "data/ballon_dor").glob("*.csv"))
 
 RUNS = {  # name: (extra inputs, hidden layer sizes, activation, learning rate)
@@ -74,7 +86,8 @@ def load(years):
 
 
 def raw_matrix(rows, extra):
-    """Input columns per run; None = missing. Edition-centred values use only that year's rows."""
+    """Input columns per run; None = missing. Edition-centred values use only that year's rows.
+    "-<column>" in extra leaves out that trophy, stage or club-goal column (for ablation())."""
     means = {}
     if "centred" in extra:
         for y in {r["year"] for r in rows}:
@@ -82,7 +95,7 @@ def raw_matrix(rows, extra):
             means[y] = {c: statistics.fmean([r[c] for r in yr if r[c] is not None] or [0]) for c in BASE}
     out = []
     for r in rows:
-        x = [r[c] for c in BASE]
+        x = [r[c] for c in BASE if "-" + c not in extra]
         if "age" in extra:
             x.append(float(r["age"]))
         if "position" in extra:
@@ -92,7 +105,7 @@ def raw_matrix(rows, extra):
         if "national_goals" in extra:
             x.append(r["national_goals"])
         if "club_goals" in extra:
-            x += [r[c] for c in CLUB_GOALS]
+            x += [r[c] for c in CLUB_GOALS if "-" + c not in extra]
         if "centred" in extra:
             x += [None if r[c] is None else r[c] - means[r["year"]][c] for c in BASE]
         out.append(x)
@@ -116,37 +129,19 @@ def fit_prep(X):
 
 # ---------- network ----------
 
-ACT = {"softplus": (lambda z: z if z > 30 else math.log1p(math.exp(z)), lambda z: 1 / (1 + math.exp(-z))),
-       "relu": (lambda z: max(0.0, z), lambda z: 1.0 if z > 0 else 0.0)}
-
-
-def init(n, hidden, seed):
-    """Layers [{'W': n_in x n_out, 'b': n_out}], hidden sizes then a 1-node linear output."""
-    rnd = random.Random(seed)
-    sizes = [n, *hidden, 1]
-    layers = []
-    for a, b in zip(sizes, sizes[1:]):
-        lim = math.sqrt(6 / (a + b)) if hidden else 0.0  # Glorot uniform as Keras Dense; linear model starts at 0
-        layers.append({"W": [[rnd.uniform(-lim, lim) for _ in range(b)] for _ in range(a)], "b": [0.0] * b})
-    return layers
+def init(n, hidden, act, seed):
+    """Keras Dense hidden layers (Glorot uniform), then a 1-node linear output; the linear model starts at 0."""
+    keras.utils.set_random_seed(seed)
+    return keras.Sequential([keras.Input((n,)), *(keras.layers.Dense(h, act) for h in hidden),
+                             keras.layers.Dense(1, kernel_initializer="glorot_uniform" if hidden else "zeros")])
 
 
 def n_params(p):
-    return sum(len(L["b"]) + sum(map(len, L["W"])) for L in p)
+    return p.count_params()
 
 
-def forward(p, x, act):
-    """Activations per layer (input first), pre-activations per layer, and the output."""
-    hs, zs = [x], []
-    for k, L in enumerate(p):
-        z = [b + sum(h * L["W"][i][j] for i, h in enumerate(hs[-1])) for j, b in enumerate(L["b"])]
-        zs.append(z)
-        hs.append(z if k == len(p) - 1 else [ACT[act][0](v) for v in z])
-    return hs, zs, hs[-1][0]
-
-
-def predict(p, X, act):
-    return [forward(p, x, act)[2] for x in X]
+def predict(p, X):
+    return p(tf.constant(X, tf.float64))[:, 0].numpy().tolist()
 
 
 def rank_pairs(rows):
@@ -157,71 +152,62 @@ def rank_pairs(rows):
 
 def pair_loss(preds, pairs):
     """Mean logistic loss log(1 + exp(-(s_better - s_worse))) over the pairs."""
-    return statistics.fmean(ACT["softplus"][0](preds[j] - preds[i]) for i, j in pairs)
+    return tf.reduce_mean(tf.nn.softplus(tf.gather(preds, [j for _, j in pairs]) - tf.gather(preds, [i for i, _ in pairs])))
 
 
-def grads(p, X, Y, act, pairs=None):
-    """Loss and its gradients for the whole batch (full-batch gradient descent): MSE on Y, or,
-    with pairs, the mean pairwise logistic loss."""
-    g = [{"W": [[0.0] * len(r) for r in L["W"]], "b": [0.0] * len(L["b"])} for L in p]
-    fw = [forward(p, x, act) for x in X]
-    outs, n = [f[2] for f in fw], len(X)
-    if pairs is None:
-        loss = sum((o - y) ** 2 for o, y in zip(outs, Y)) / n
-        dout = [2 * (o - y) / n for o, y in zip(outs, Y)]
-    else:
-        loss, dout = pair_loss(outs, pairs), [0.0] * n
-        for i, j in pairs:
-            s = ACT["softplus"][1](outs[j] - outs[i]) / len(pairs)  # sigmoid(-(s_i - s_j))
-            dout[i] -= s
-            dout[j] += s
-    for (hs, zs, _), d0 in zip(fw, dout):
-        d = [d0]  # dLoss/dz for the output layer
-        for k in range(len(p) - 1, -1, -1):
-            for j, dj in enumerate(d):
-                g[k]["b"][j] += dj
-                for i, h in enumerate(hs[k]):
-                    g[k]["W"][i][j] += dj * h
-            if k:
-                d = [sum(p[k]["W"][i][j] * dj for j, dj in enumerate(d)) * ACT[act][1](zs[k - 1][i])
-                     for i in range(len(hs[k]))]
-    return loss, g
+def batch_loss(out, Y, pairs=None):
+    """MSE on Y, or, with pairs, the mean pairwise logistic loss."""
+    return tf.reduce_mean((out - Y) ** 2) if pairs is None else pair_loss(out, pairs)
 
 
 def train(X, Y, hidden, act, lr, epochs, seed, Xv=None, pairs=None):
-    """Returns params, training-loss curve and (if Xv) validation predictions after every epoch."""
-    p = init(len(X[0]), hidden, seed)
+    """Full-batch gradient descent. Returns params, training-loss curve and (if Xv) validation
+    predictions after every epoch."""
+    p = init(len(X[0]), hidden, act, seed)
     sizes = [len(X[0]), *hidden, 1]
     assert n_params(p) == sum(a * b + b for a, b in zip(sizes, sizes[1:]))
+    opt, X, Y = keras.optimizers.SGD(lr), tf.constant(X, tf.float64), tf.constant(Y, tf.float64)
+    Xv_t = X[:0] if Xv is None else tf.constant(Xv, tf.float64)
+
+    @tf.function
+    def step():
+        with tf.GradientTape() as tape:
+            loss = batch_loss(p(X)[:, 0], Y, pairs)
+        opt.apply_gradients(zip(tape.gradient(loss, p.trainable_variables), p.trainable_variables))
+        return loss, p(Xv_t)[:, 0]
     losses, val_preds = [], []
     for _ in range(epochs):
-        loss, g = grads(p, X, Y, act, pairs)
-        losses.append(loss)
-        for L, G in zip(p, g):
-            L["b"] = [b - lr * gb for b, gb in zip(L["b"], G["b"])]
-            L["W"] = [[w - lr * gw for w, gw in zip(r, gr)] for r, gr in zip(L["W"], G["W"])]
+        loss, vp = step()
+        losses.append(float(loss))
         if Xv is not None:
-            val_preds.append(predict(p, Xv, act))
+            val_preds.append(vp.numpy().tolist())
     return p, losses, val_preds
 
 
-def grad_check():
-    """Backprop must match finite differences, for one and two hidden layers."""
+def torch_check():
+    """Keras loss and gradients must match a torch copy of the same model, for one and two hidden layers."""
     rnd = random.Random(0)
     X = [[rnd.gauss(0, 1) for _ in range(3)] for _ in range(5)]
     Y = [rnd.random() for _ in range(5)]
-    for act in ACT:
+    for act in ("softplus", "relu"):
         for hidden in [(2,), (2, 2)]:
             for pairs in [None, [(0, 1), (0, 2), (3, 4), (1, 4)]]:
-                p = init(3, hidden, 1)
-                _, g = grads(p, X, Y, act, pairs)
-                for k, L in enumerate(p):
-                    for i, j in [(len(L["W"]) - 1, 0)]:
-                        v0, eps = L["W"][i][j], 1e-6
-                        L["W"][i][j] = v0 + eps; up = grads(p, X, Y, act, pairs)[0]
-                        L["W"][i][j] = v0 - eps; down = grads(p, X, Y, act, pairs)[0]
-                        L["W"][i][j] = v0
-                        assert abs((up - down) / (2 * eps) - g[k]["W"][i][j]) < 1e-6, (act, hidden, k, pairs)
+                p = init(3, hidden, act, 1)
+                with tf.GradientTape() as tape:
+                    loss = batch_loss(p(tf.constant(X, tf.float64))[:, 0], tf.constant(Y, tf.float64), pairs)
+                g = tape.gradient(loss, p.trainable_variables)
+                w = [torch.tensor(v.numpy(), requires_grad=True) for v in p.trainable_variables]  # kernel, bias per layer
+                h = torch.tensor(X, dtype=torch.float64)
+                for k in range(0, len(w), 2):
+                    h = h @ w[k] + w[k + 1]
+                    if k < len(w) - 2:
+                        h = getattr(torch.nn.functional, act)(h)
+                out = h[:, 0]
+                tl = (((out - torch.tensor(Y, dtype=torch.float64)) ** 2).mean() if pairs is None else
+                      torch.nn.functional.softplus(out[[j for _, j in pairs]] - out[[i for i, _ in pairs]]).mean())
+                tl.backward()
+                assert abs(float(loss) - tl.item()) < 1e-9, (act, hidden, pairs)
+                assert all(torch.allclose(torch.tensor(a.numpy()), b.grad, atol=1e-9) for a, b in zip(g, w)),                     (act, hidden, pairs)
 
 
 # ---------- evaluation ----------
@@ -276,7 +262,7 @@ def loyo(rows, extra, hidden, act, lr, seed, rank=False, at=None):
                               seed, prep(raw_matrix(va, extra)), rank_pairs(tr) if rank else None)
         tr_curves.append(losses)
         va_pairs = rank_pairs(va)
-        va_curves.append([pair_loss(p, va_pairs) if rank else mse(p, va) for p in vp])
+        va_curves.append([float(pair_loss(p, va_pairs)) if rank else mse(p, va) for p in vp])
         folds.append((va, vp))
     tr_mean = [statistics.fmean(c) for c in zip(*tr_curves)]
     va_mean = [statistics.fmean(c) for c in zip(*va_curves)]
@@ -289,7 +275,7 @@ def test_eval(train_rows, test_rows, extra, hidden, act, lr, epochs, seed, rank=
     prep = fit_prep(raw_matrix(train_rows, extra))
     p, _, _ = train(prep(raw_matrix(train_rows, extra)), [r["y"] for r in train_rows], hidden, act, lr,
                     epochs, seed, pairs=rank_pairs(train_rows) if rank else None)
-    preds = predict(p, prep(raw_matrix(test_rows, extra)), act)
+    preds = predict(p, prep(raw_matrix(test_rows, extra)))
     by_year = {}
     for r, v in zip(test_rows, preds):
         by_year.setdefault(r["year"], ([], []))
@@ -357,6 +343,31 @@ def read_scorings(record):
     return json.loads(record.read_text(encoding="utf-8")) if record.exists() else []
 
 
+def ablation(rows, name, full_years, ex):
+    """Refit run `name` without each input column, leave-one-year-out on the training years only.
+    A column helps (or hurts) if the paired 95% interval of held-out hits, refit minus full model,
+    lies entirely below (or above) 0. The last row drops the three columns that changed nothing alone."""
+    extra, hidden, act, lr = RUNS[name]
+    # shortcut: covers the trophy, stage, national- and club-goal inputs only; extend if the final run adds others
+    cols = BASE + ["national_goals"] * ("national_goals" in extra) + CLUB_GOALS * ("club_goals" in extra)
+    variants = {c: [e for e in extra if e != c] + ["-" + c] for c in cols}
+    n = len(raw_matrix(rows[:1], extra)[0])
+    assert all(len(raw_matrix(rows[:1], v)[0]) == n - 1 for v in variants.values())  # each drops exactly one
+    variants["uel, copa, club_other"] = extra + ["-trophies_uel", "-trophies_copa_america", "-club_other_goals"]
+    jobs = {k: ex.submit(loyo, rows, v, hidden, act, lr, 8) for k, v in variants.items()}
+    base = [y.hits for y in full_years]
+    print(f"\nAblation: {name} refit without one column, leave-one-year-out {TRAIN_YEARS[0]}-{TRAIN_YEARS[-1]} "
+          f"(full model: {avg(full_years, 0):.2f} hits, {avg(full_years, 1):.2f} exact)")
+    print(f"{'dropped':26s} {'epoch':>5s} {'val loss':>8s} {'hits':>6s} {'exact':>6s} {'spearman':>8s}   "
+          "hits diff vs full [95%]")
+    for k, job in jobs.items():
+        _, va, ep, per_year = job.result()
+        d, lo, hi = paired([y.hits for y in per_year], base)
+        verdict = "column helps" if hi < 0 else "better without it" if lo > 0 else "no clear difference"
+        print(f"{k:26s} {ep:5d} {va[ep - 1]:8.4f} {avg(per_year, 0):6.2f} {avg(per_year, 1):6.2f} "
+              f"{avg(per_year, 2):8.3f}   {d:+.2f} [{lo:+.2f}, {hi:+.2f}] {verdict}")
+
+
 def main():
     record = ROOT / "results" / f"final_{HIDDEN_YEAR}.json"
     if "--final" in sys.argv:
@@ -369,7 +380,7 @@ def main():
                                     text=True, cwd=ROOT).stdout.strip() or None
         except FileNotFoundError:
             commit = None
-    grad_check()
+    torch_check()
     train_rows, test_rows = load(TRAIN_YEARS), load(TEST_YEARS)
     tie_check(train_rows + test_rows)
     paired_check()
@@ -444,6 +455,8 @@ def main():
         print(f"  {challenger} {statistics.fmean(a):.2f} vs {held} {statistics.fmean(b):.2f}: diff {d:+.2f} "
               f"[{lo:+.2f}, {hi:+.2f}] -> {final}")
     print(f"Final model: {final}")
+    if "--ablation" in sys.argv:
+        ablation(train_rows, final, loyo_years[final], ex)
 
     print(f"\nTest {TEST_YEARS[0]}-{TEST_YEARS[-1]} ({len(test_rows)} rows): seed 8, then mean +- sd over seeds {SEEDS}")
     print(f"{'run':26s} {'params':>6s} {'MSE':>7s} {'hits':>6s} {'exact':>6s}   {'hits mean+-sd':>13s} {'exact mean+-sd':>13s}")

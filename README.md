@@ -116,14 +116,16 @@ python pipeline/build_windows.py && python pipeline/build_features.py && python 
 
 ## Model
 
-[`model/nn_model.py`](model/nn_model.py) predicts each edition's top 10 from the performance features. It uses
-only the Python standard library and is a small dense network, as in the DSA312 lectures: one
-hidden layer, a linear output and full-batch gradient descent. A linear model (no hidden layer)
-is trained the same way as a baseline.
+[`model/nn_model.py`](model/nn_model.py) predicts each edition's top 10 from the performance features. It is a
+small dense network in TensorFlow/Keras, as in the DSA312 lectures: one hidden layer, a linear
+output and full-batch gradient descent. A linear model (no hidden layer) is trained the same way
+as a baseline. PyTorch is used only to check the Keras gradients.
 
 ```bash
+pip install tensorflow-cpu torch   # Python 3.12; TF 2.21 and torch 2.15 were used
 python model/nn_model.py           # choose the model on 2000–2015, report 2016–2025
 python model/nn_model.py --final   # also refit on 2000–2025 and score 2026
+python model/nn_model.py --ablation   # also refit the final model without each input (2000–2015 only)
 ```
 
 `--final` appends each scoring to `results/final_2026.json` and refuses to run once that file
@@ -163,9 +165,15 @@ holds one, unless `--rescore` is passed; the extra scoring is then flagged post 
   That does not make the test score clean: 2016–2025 had already been looked at many times,
   across all the runs below and the old rule. The first edition no choice here has seen is 2027
   (issue #6).
-  Each time the script runs, backprop is first checked against finite differences.
+  Each time the script runs, the Keras loss and gradients are first checked against a PyTorch
+  copy of the same model.
 
 ### Results
+
+**Re-run on 28 Nov 2026 after moving the network to TensorFlow/Keras.** The linear runs (1, 11,
+13, 15), the baselines and every test comparison give the same numbers as before, to the last
+digit. The networks start from a different random draw for the same seed, so their rows moved
+(test hits by up to 1.11, run 3). The rule picked the same model.
 
 **Re-run again on 15 Nov 2026 after a trophy-parser fix.** Lines under sub-headings of a player's
 Records or Individual honours (e.g. "Sweden's only player to score in three consecutive Euros")
@@ -193,7 +201,7 @@ Selected model, by the rule above:
 | **13 linear + national, club goals** | **6.00 / 1.12** | **5.44 / 1.00** | – |
 
 The comparisons behind it, on held-out hits per edition (network averaged over 5 seeds):
-run 12, the best network, 5.58 vs 6.00, diff −0.43 [−0.80, −0.04], so run 13 stays; run 15, the
+run 12, the best network, 5.50 vs 6.00, diff −0.50 [−0.85, −0.16], so run 13 stays; run 15, the
 best ranking run, 5.88 vs 6.00, diff −0.12 [−0.50, +0.25], so run 13 stays.
 
 Exploratory runs and baselines (not used for selection):
@@ -204,12 +212,12 @@ Exploratory runs and baselines (not used for selection):
 | Previous edition's rank, unlisted players last (no learning) | 5.87 / 1.00 (2001–2015) | 5.33 / 0.78 | – |
 | Major winners first: UCL, World Cup, Euro and Copa titles, then the heuristic (no learning) | 4.69 / 0.94 | 4.89 / 0.89 | – |
 | 1 linear | 4.62 / 0.62 | 4.78 / 1.11 | – |
-| 3 network, 4 softplus nodes | 4.62 / 0.56 | 4.00 / 0.67 | 4.62 ± 0.40 |
-| 6 network + age, position | 5.25 / 0.88 | 5.44 / 0.67 | 5.02 ± 0.32 |
-| 9 network, two layers of 4 | 4.19 / 0.44 | 4.67 / 0.78 | 4.82 ± 0.19 |
+| 3 network, 4 softplus nodes | 4.62 / 0.75 | 5.11 / 0.44 | 4.98 ± 0.22 |
+| 6 network + age, position | 5.44 / 0.75 | 5.00 / 0.44 | 5.09 ± 0.18 |
+| 9 network, two layers of 4 | 4.19 / 0.25 | 4.33 / 0.44 | 4.49 ± 0.26 |
 | 11 linear + national goals | 4.62 / 0.44 | 5.33 / 0.56 | – |
-| 12 network + national, club goals | 5.31 / 0.75 | 5.11 / 1.44 | 5.22 ± 0.19 |
-| 14 ranking network + national, club goals | 5.50 / 0.69 | 5.44 / 1.11 | 5.33 ± 0.17 |
+| 12 network + national, club goals | 5.62 / 0.88 | 5.00 / 0.78 | 5.20 ± 0.19 |
+| 14 ranking network + national, club goals | 5.56 / 1.12 | 4.78 / 0.89 | 5.27 ± 0.29 |
 | 15 ranking linear + national, club goals | 5.88 / 0.62 | 5.11 / 1.00 | – |
 
 - **The final model does not clearly beat the simplest baseline.** Ranking nominees by where
@@ -235,6 +243,28 @@ Exploratory runs and baselines (not used for selection):
 - Blanks are not spread the same way in training and test. In 2016–2025 a missing club-goal value
   is more often a top-10 player than in 2000–2015 (45% vs 29% for league goals). Some of the gain on the held-out
   years may not carry over to test for that reason.
+
+### Which inputs matter (ablation)
+
+`--ablation` refits run 13 once per input column with that column left out, on leave-one-year-out
+2000–2015 only (no test or 2026 number is used), and compares held-out hits per edition with the
+full model (6.00), paired as in model selection:
+
+| Left out | Held-out hits | Diff vs full [95%] |
+|---|---|---|
+| League goals | 4.94 | **−1.06 [−1.50, −0.56]**, helps |
+| World Cup titles | 5.56 | **−0.44 [−0.81, −0.12]**, helps |
+| National goals | 5.75 | −0.25 [−0.56, +0.06] |
+| League, UCL or Euro titles (each) | 5.81 | −0.19 |
+| Other club or international titles | 5.88 / 5.94 | −0.12 / −0.06 |
+| Cup titles, tournament stage, UCL goals (each) | 6.00 | 0.00, mixed by edition |
+| UEL titles, Copa América titles, other club goals (each, or all three together) | 6.00 | 0.00 [0.00, 0.00] |
+
+No column is clearly better left out. League goals carry most of the club-goal gain (runs 11 → 13).
+UEL titles, Copa América titles and other club goals change no held-out top 10, alone or together
+(validation loss 0.0821 vs 0.0834 without all three). The model was not switched to that smaller
+version: its hits are identical, and it would mean another look at 2016–2025. It is a candidate to
+fix before 2027 (issue #6). With 14 single-column tests, the World Cup result could be chance.
 
 ### How sure are these numbers?
 
@@ -267,17 +297,19 @@ hits), so this only matters next to the held-out 2000–2015 figures, where list
 |---|---|---|---|
 | **First blind 2026 prediction**: run 11, refit on 2000–2025 | **7** | **0** | **0.43** |
 | Second, post hoc scoring made after further development: run 15, refit on 2000–2025 | 6 | 2 | 0.51 |
+| Third, post hoc, after the Keras port (28 Nov 2026): run 13, the current pick, refit on 2000–2025 | 6 | 2 | 0.47 |
 | Previous edition's rank (no learning) | 5 | 0 | – |
 
 Only run 11's score is a blind result. Between the two scorings club goals and the ranking runs
-were added and run 15 became the pick, so run 15's score is not a prediction. On one edition 7, 6 and 5 hits cannot be told apart: a
+were added and run 15 became the pick, so run 15's score is not a prediction, and nor is run 13's. On one edition 7, 6 and 5 hits cannot be told apart: a
 model's hits move by more than one from edition to edition (see "How sure are these numbers?").
-Both scores predate the tie-break fix (ties went to the player who really finished higher); 2026
-was not re-scored, to avoid a third look. Both also used the old 2026 window (1 Aug 2025 –
+The first two scores predate the tie-break fix (ties went to the player who really finished higher)
+and used the old 2026 window (1 Aug 2025 –
 31 Jul 2026, deadline estimated); the features now use the published window, 3 Aug 2025 –
 19 Jul 2026 (stated in the edition's Wikipedia article), with voting closed 28 Sep 2026 (press).
 Season windows (2022 on) are read from each edition's article where it states them; this also
-moved the 2025 window end to 13 Jul 2025, the Club World Cup final. Both were also computed with `intl_tournament_*` blank
+moved the 2025 window end to 13 Jul 2025, the Club World Cup final. Run 13's third scoring has the tie-break fix, the published window and the later feature fixes. All
+three were computed with `intl_tournament_*` blank
 for 29 of 30 nominees (StatsBomb has no 2026 World Cup, see `data/features/gaps.md`); the runs
 scored here do not use those columns. The first clean out-of-sample result will be 2027,
 predicted and committed before its ceremony.
